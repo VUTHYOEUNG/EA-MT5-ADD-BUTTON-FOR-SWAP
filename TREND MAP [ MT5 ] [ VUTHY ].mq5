@@ -1,6 +1,6 @@
 #property strict
-#property version "2.30"
-#property description "Two manually selected trend lines with EMA-filtered entries."
+#property version "2.31"
+#property description "Manual trend-line system with an independent optional SAR channel engine."
 
 #include <Trade/Trade.mqh>
 
@@ -29,6 +29,32 @@ input int                EmaSlowPeriod       = 400;
 input int                EmaCandleIndex      = 2;
 input ulong              MagicNumber         = 26001230;
 input int                DeviationPoints     = 20;
+
+input group "Channel Automated System - SAR"
+input bool               ChannelTradingEnabled       = false;
+input ulong              ChannelMagicNumber          = 26001231;
+input ENUM_TIMEFRAMES    ChannelSignalTimeframe      = PERIOD_M15;
+input double             ChannelSarStep              = 0.02;
+input double             ChannelSarMaximum           = 0.2;
+input bool               ChannelUseLimitOrders       = false;
+input int                ChannelEntryDistancePoints  = 100;
+input bool               ChannelUseStopLoss          = true;
+input int                ChannelStopLossPoints       = 900;
+input bool               ChannelUseTakeProfit        = true;
+input int                ChannelTakeProfitPoints     = 1800;
+input double             ChannelFixedLot             = 0.01;
+input bool               ChannelUseOptimizedLot      = false;
+input double             ChannelOptimizedLotPercent  = 1.0;
+input int                ChannelMaxBuyPositions      = 1;
+input int                ChannelMaxSellPositions     = 1;
+input bool               ChannelUseSpreadProtection  = true;
+input int                ChannelMaxSpreadPoints      = 200;
+input bool               ChannelUseSlippage          = true;
+input int                ChannelSlippagePoints       = 20;
+input bool               ChannelUseTrailingStop      = false;
+input int                ChannelTrailActivationPoints= 200;
+input int                ChannelTrailDistancePoints  = 100;
+input int                ChannelTrailStepPoints      = 20;
 
 // Layout rows: X,Y,width,height|caption. X is relative to the SAR row's left edge.
 input group "SAR monitor layout"
@@ -85,8 +111,11 @@ struct ButtonLayout
 ButtonLayout layouts[33];
 
 CTrade trade;
+CTrade channelTrade;
 int fastHandle = INVALID_HANDLE;
 int slowHandle = INVALID_HANDLE;
+int channelSarHandle = INVALID_HANDLE;
+datetime channelLastEntryBar = 0;
 ENUM_TIMEFRAMES sarTimeframes[7]={PERIOD_M1,PERIOD_M5,PERIOD_M15,PERIOD_M30,
                                  PERIOD_H1,PERIOD_H4,PERIOD_D1};
 string sarNames[7]={"M1","M5","M15","M30","H1","H4","D1"};
@@ -1083,6 +1112,229 @@ void Process()
    Render();
   }
 
+double ChannelVolume()
+  {
+   double volume=ChannelFixedLot;
+   if(ChannelUseOptimizedLot)
+     {
+      double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+      volume=(equity*ChannelOptimizedLotPercent)/100.0/1000.0;
+      if(volume<0.01)
+         volume=0.01;
+     }
+   double minVolume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double maxVolume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+   double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   if(!MathIsValidNumber(volume) || minVolume<=0 || maxVolume<minVolume || step<=0)
+      return 0;
+   volume=MathMax(volume,minVolume);
+   volume=MathMin(volume,maxVolume);
+   volume=MathFloor(volume/step+1e-8)*step;
+   int digits=0;
+   double scaledStep=step;
+   while(digits<8 && MathAbs(scaledStep-MathRound(scaledStep))>1e-8)
+     {
+      scaledStep*=10.0;
+      digits++;
+     }
+   return NormalizeDouble(MathMax(volume,minVolume),digits);
+  }
+
+int ChannelSideOrderCount(const bool buy)
+  {
+   int count=0;
+   for(int i=PositionsTotal()-1;i>=0;i--)
+     {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=ChannelMagicNumber)
+         continue;
+      long type=PositionGetInteger(POSITION_TYPE);
+      if((buy && type==POSITION_TYPE_BUY) || (!buy && type==POSITION_TYPE_SELL))
+         count++;
+     }
+   for(int i=OrdersTotal()-1;i>=0;i--)
+     {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL)!=_Symbol ||
+         (ulong)OrderGetInteger(ORDER_MAGIC)!=ChannelMagicNumber)
+         continue;
+      long type=OrderGetInteger(ORDER_TYPE);
+      if((buy && (type==ORDER_TYPE_BUY_LIMIT || type==ORDER_TYPE_BUY_STOP ||
+                  type==ORDER_TYPE_BUY_STOP_LIMIT)) ||
+         (!buy && (type==ORDER_TYPE_SELL_LIMIT || type==ORDER_TYPE_SELL_STOP ||
+                   type==ORDER_TYPE_SELL_STOP_LIMIT)))
+         count++;
+     }
+   return count;
+  }
+
+bool ChannelTradeAccepted(const bool sent)
+  {
+   uint result=channelTrade.ResultRetcode();
+   return sent && (result==TRADE_RETCODE_DONE || result==TRADE_RETCODE_PLACED ||
+                   result==TRADE_RETCODE_DONE_PARTIAL);
+  }
+
+void PlaceChannelOrder(const bool buy,const datetime barTime)
+  {
+   channelLastEntryBar=barTime;
+   int maxPositions=buy ? ChannelMaxBuyPositions : ChannelMaxSellPositions;
+   if(maxPositions==0)
+      return;
+   if(ChannelSideOrderCount(buy)>=maxPositions)
+      return;
+   if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=
+      ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+     {
+      Print("Channel SAR: automatic entries require a hedging account.");
+      return;
+     }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol,tick) || tick.bid<=0 || tick.ask<=0)
+     {
+      Print("Channel SAR: no valid market quote; entry skipped.");
+      return;
+     }
+   double spreadPoints=(tick.ask-tick.bid)/_Point;
+   if(ChannelUseSpreadProtection && spreadPoints>ChannelMaxSpreadPoints)
+     {
+      PrintFormat("Channel SAR: spread %.1f points exceeds maximum %d; entry skipped.",
+                  spreadPoints,ChannelMaxSpreadPoints);
+      return;
+     }
+   double volume=ChannelVolume();
+   double tickSize=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+   if(volume<=0 || tickSize<=0)
+     {
+      Print("Channel SAR: invalid symbol lot or tick-size settings; entry skipped.");
+      return;
+     }
+
+   double entry=buy ? tick.ask : tick.bid;
+   if(ChannelUseLimitOrders)
+     {
+      if(ChannelEntryDistancePoints<=0)
+        {
+         Print("Channel SAR: limit order distance must be greater than zero.");
+         return;
+        }
+      entry=buy ? PriceDown(tick.ask-ChannelEntryDistancePoints*_Point,tickSize)
+                : PriceUp(tick.bid+ChannelEntryDistancePoints*_Point,tickSize);
+      int minStopPoints=(int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL);
+      if(entry<=0 || (buy ? tick.ask-entry : entry-tick.bid)<minStopPoints*_Point)
+        {
+         Print("Channel SAR: limit price is inside the broker's minimum distance.");
+         return;
+        }
+     }
+
+   double sl=0,tp=0;
+   if(ChannelUseStopLoss)
+      sl=buy ? PriceDown(entry-ChannelStopLossPoints*_Point,tickSize)
+             : PriceUp(entry+ChannelStopLossPoints*_Point,tickSize);
+   if(ChannelUseTakeProfit)
+      tp=buy ? PriceUp(entry+ChannelTakeProfitPoints*_Point,tickSize)
+             : PriceDown(entry-ChannelTakeProfitPoints*_Point,tickSize);
+   int minStopPoints=(int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL);
+   double minStopDistance=minStopPoints*_Point;
+   if((sl>0 && (buy ? entry-sl : sl-entry)<minStopDistance) ||
+      (tp>0 && (buy ? tp-entry : entry-tp)<minStopDistance))
+     {
+      Print("Channel SAR: SL or TP is inside the broker's minimum stop distance.");
+      return;
+     }
+
+   bool sent=false;
+   if(ChannelUseLimitOrders)
+      sent=buy ? channelTrade.BuyLimit(volume,entry,_Symbol,sl,tp,ORDER_TIME_GTC,0,
+                                       "Channel SAR BUY")
+               : channelTrade.SellLimit(volume,entry,_Symbol,sl,tp,ORDER_TIME_GTC,0,
+                                        "Channel SAR SELL");
+   else
+      sent=buy ? channelTrade.Buy(volume,_Symbol,0,sl,tp,"Channel SAR BUY")
+               : channelTrade.Sell(volume,_Symbol,0,sl,tp,"Channel SAR SELL");
+   if(!ChannelTradeAccepted(sent))
+      Print("Channel SAR: ",buy ? "BUY" : "SELL"," order failed: ",
+            channelTrade.ResultRetcodeDescription());
+   else
+      Print("Channel SAR: ",buy ? "BUY" : "SELL"," order accepted; lot ",
+            DoubleToString(volume,8),", signal candle ",
+            TimeToString(barTime,TIME_DATE|TIME_MINUTES),".");
+  }
+
+void ProcessChannelEngine()
+  {
+   if(!ChannelTradingEnabled || channelSarHandle==INVALID_HANDLE)
+      return;
+   datetime currentBar=iTime(_Symbol,ChannelSignalTimeframe,0);
+   if(currentBar<=0 || currentBar==channelLastEntryBar)
+      return;
+   MqlRates candle[1];
+   double sar[1];
+   if(CopyRates(_Symbol,ChannelSignalTimeframe,1,1,candle)!=1 ||
+      CopyBuffer(channelSarHandle,0,1,1,sar)!=1 ||
+      candle[0].time<=0 || candle[0].close<=0 ||
+      !MathIsValidNumber(candle[0].close) || sar[0]<=0 ||
+      sar[0]==EMPTY_VALUE || !MathIsValidNumber(sar[0]))
+      return;
+   if(candle[0].close>sar[0])
+      PlaceChannelOrder(true,currentBar);
+   else if(candle[0].close<sar[0])
+      PlaceChannelOrder(false,currentBar);
+  }
+
+void ManageChannelTrailing()
+  {
+   if(!ChannelTradingEnabled || !ChannelUseTrailingStop)
+      return;
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol,tick) || tick.bid<=0 || tick.ask<=0)
+      return;
+   double tickSize=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize<=0)
+      return;
+   double minStopDistance=SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
+   for(int i=PositionsTotal()-1;i>=0;i--)
+     {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         PositionGetInteger(POSITION_MAGIC)!=ChannelMagicNumber)
+         continue;
+      long type=PositionGetInteger(POSITION_TYPE);
+      double open=PositionGetDouble(POSITION_PRICE_OPEN);
+      double oldSL=PositionGetDouble(POSITION_SL);
+      double tp=PositionGetDouble(POSITION_TP);
+      double profitPoints=type==POSITION_TYPE_BUY ? (tick.bid-open)/_Point
+                                                  : (open-tick.ask)/_Point;
+      if(profitPoints<ChannelTrailActivationPoints)
+         continue;
+      double newSL=type==POSITION_TYPE_BUY
+                   ? PriceDown(tick.bid-ChannelTrailDistancePoints*_Point,tickSize)
+                   : PriceUp(tick.ask+ChannelTrailDistancePoints*_Point,tickSize);
+      if(newSL<=0 ||
+         (type==POSITION_TYPE_BUY && tick.bid-newSL<minStopDistance) ||
+         (type==POSITION_TYPE_SELL && newSL-tick.ask<minStopDistance))
+         continue;
+      bool improve=type==POSITION_TYPE_BUY
+                   ? (oldSL==0 || newSL-oldSL>=ChannelTrailStepPoints*_Point)
+                   : (oldSL==0 || oldSL-newSL>=ChannelTrailStepPoints*_Point);
+      if(!improve)
+         continue;
+      if(!channelTrade.PositionModify(ticket,newSL,tp) ||
+         channelTrade.ResultRetcode()!=TRADE_RETCODE_DONE)
+         Print("Channel SAR: trailing stop update failed for #",ticket,": ",
+               channelTrade.ResultRetcodeDescription());
+     }
+  }
+
 int OnInit()
   {
    if(!InitLayouts())
@@ -1092,6 +1344,22 @@ int OnInit()
       EmaFastPeriod<=0 || EmaSlowPeriod<=0 || EmaCandleIndex<1 || DeviationPoints<0)
      {
       Print("TrendMap: invalid input settings.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(ChannelMagicNumber==MagicNumber ||
+      ChannelSarStep<=0 || ChannelSarMaximum<=ChannelSarStep ||
+      ChannelEntryDistancePoints<0 || ChannelStopLossPoints<0 ||
+      ChannelTakeProfitPoints<0 || ChannelFixedLot<=0 ||
+      ChannelOptimizedLotPercent<=0 || ChannelMaxBuyPositions<0 ||
+      ChannelMaxSellPositions<0 || ChannelMaxSpreadPoints<0 ||
+      ChannelSlippagePoints<0 || ChannelTrailActivationPoints<0 ||
+      ChannelTrailDistancePoints<=0 || ChannelTrailStepPoints<=0 ||
+      (ChannelUseLimitOrders && ChannelEntryDistancePoints==0) ||
+      (ChannelUseSpreadProtection && ChannelMaxSpreadPoints==0) ||
+      (ChannelUseStopLoss && ChannelStopLossPoints==0) ||
+      (ChannelUseTakeProfit && ChannelTakeProfitPoints==0))
+     {
+      Print("Channel SAR: invalid input settings or magic number is not separate.");
       return INIT_PARAMETERS_INCORRECT;
      }
    prefix="TrendMap_"+IntegerToString(ChartID())+"_";
@@ -1115,9 +1383,23 @@ int OnInit()
       if(sarHandles[i]==INVALID_HANDLE)
          Print("TrendMap: cannot create ",sarNames[i]," SAR monitor: ",GetLastError());
      }
+   if(ChannelTradingEnabled)
+     {
+      ResetLastError();
+      channelSarHandle=iSAR(_Symbol,ChannelSignalTimeframe,
+                            ChannelSarStep,ChannelSarMaximum);
+      if(channelSarHandle==INVALID_HANDLE)
+        {
+         Print("Channel SAR: cannot create entry indicator: ",GetLastError());
+         return INIT_FAILED;
+        }
+     }
    trade.SetExpertMagicNumber(MagicNumber);
    trade.SetDeviationInPoints(DeviationPoints);
    trade.SetTypeFillingBySymbol(_Symbol);
+   channelTrade.SetExpertMagicNumber((ulong)ChannelMagicNumber);
+   channelTrade.SetDeviationInPoints(ChannelUseSlippage ? ChannelSlippagePoints : 0);
+   channelTrade.SetTypeFillingBySymbol(_Symbol);
    LoadPoints();
    autoPaused=GlobalVariableCheck(StateName("pause"));
    ResetScan();
@@ -1132,16 +1414,24 @@ void OnDeinit(const int reason)
    EventKillTimer();
    if(fastHandle!=INVALID_HANDLE) IndicatorRelease(fastHandle);
    if(slowHandle!=INVALID_HANDLE) IndicatorRelease(slowHandle);
+   if(channelSarHandle!=INVALID_HANDLE) IndicatorRelease(channelSarHandle);
    for(int i=0;i<7;i++)
       if(sarHandles[i]!=INVALID_HANDLE) IndicatorRelease(sarHandles[i]);
    ObjectsDeleteAll(0,prefix);
   }
 
-void OnTick() { Process(); }
+void OnTick()
+  {
+   ProcessChannelEngine();
+   ManageChannelTrailing();
+   Process();
+  }
 void OnTimer()
   {
    flashOn=!flashOn;
    UpdateSarMonitors();
+   ProcessChannelEngine();
+   ManageChannelTrailing();
    if(pickLine>=0)
       Render();
    else
