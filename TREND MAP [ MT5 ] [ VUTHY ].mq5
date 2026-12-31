@@ -46,6 +46,7 @@ input string LayoutLondon="1270,50,250,40|";   input color ColorLondon=clrGreen;
 input string LayoutNewYork="1524,50,250,40|";  input color ColorNewYork=clrRed;
 input group "Clock and power monitor layout"
 input string LayoutClock="533,52,400,35|";    input color ColorClock=clrGreen;
+input string LayoutSwap="937,52,260,35|";     input color ColorSwap=clrBlue;
 input string LayoutBuyers="0,92,500,40|";     input color ColorBuyers=clrBlue;
 input string LayoutSellers="1270,92,500,40|"; input color ColorSellers=clrRed;
 input group "Trading and setup button layout"
@@ -81,7 +82,7 @@ struct ButtonLayout
    string caption;
    color background;
   };
-ButtonLayout layouts[32];
+ButtonLayout layouts[33];
 
 CTrade trade;
 int fastHandle = INVALID_HANDLE;
@@ -177,6 +178,7 @@ bool InitLayouts()
           ReadLayout(9,"session2",LayoutLondon,ColorLondon) &&
           ReadLayout(10,"session3",LayoutNewYork,ColorNewYork) &&
           ReadLayout(11,"clock",LayoutClock,ColorClock) &&
+          ReadLayout(32,"swap",LayoutSwap,ColorSwap) &&
           ReadLayout(12,"buyers",LayoutBuyers,ColorBuyers) &&
           ReadLayout(13,"sellers",LayoutSellers,ColorSellers) &&
           ReadLayout(14,"manualBuy",LayoutManualBuy,ColorManualBuy) &&
@@ -216,7 +218,7 @@ bool LiveCaption(const string id)
   {
    return StringFind(id,"sar")==0 || StringFind(id,"session")==0 ||
           id=="clock" || id=="floating" || id=="maxPips" || id=="monitor" ||
-          id=="signal" || id=="action" || id=="equity";
+          id=="signal" || id=="action" || id=="equity" || id=="swap";
   }
 
 void SetLabel(const string name,const string text,const int x,const int y,
@@ -511,6 +513,10 @@ void PositionButtons()
    PositionSessionButtons(width);
    PositionPowerBars(width);
    CreateButton(Name("clock"),LocalClockText(),clrGreen,0,0,400,true);
+   double swapShort=SymbolInfoDouble(_Symbol,SYMBOL_SWAP_SHORT);
+   double swapLong=SymbolInfoDouble(_Symbol,SYMBOL_SWAP_LONG);
+   string swapText=StringFormat("SWAP || S=%.2f / L=%.2f",swapShort,swapLong);
+   CreateButton(Name("swap"),swapText,ColorSwap,0,0,260,true);
    double netLots=0,totalLots=0,floating=0,equity=0;
    bool positionsOK=MonitorPositions(netLots,totalLots,floating);
    ResetLastError();
@@ -1586,7 +1592,7 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
    if(id==CHARTEVENT_OBJECT_CLICK &&
       (sparam==Name("monitor") || sparam==Name("signal") || sparam==Name("action") ||
        sparam==Name("floating") || sparam==Name("maxPips") || sparam==Name("equity") ||
-       sparam==Name("clock")))
+       sparam==Name("clock") || sparam==Name("swap")))
      {
       ObjectSetInteger(0,sparam,OBJPROP_STATE,false);
       return;
