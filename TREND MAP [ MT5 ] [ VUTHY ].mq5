@@ -45,6 +45,7 @@ input int                ChannelTakeProfitPoints     = 1800;
 input double             ChannelFixedLot             = 0.01;
 input bool               ChannelUseOptimizedLot      = false;
 input double             ChannelOptimizedLotPercent  = 1.0;
+input double             ChannelMaxLot               = 100.0;
 input int                ChannelMaxBuyPositions      = 1;
 input int                ChannelMaxSellPositions     = 1;
 input bool               ChannelUseSpreadProtection  = true;
@@ -1125,11 +1126,14 @@ double ChannelVolume()
    double minVolume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
    double maxVolume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
    double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
-   if(!MathIsValidNumber(volume) || minVolume<=0 || maxVolume<minVolume || step<=0)
+   double allowedMaximum=MathMin(ChannelMaxLot,maxVolume);
+   if(!MathIsValidNumber(volume) || minVolume<=0 || allowedMaximum<minVolume || step<=0)
       return 0;
    volume=MathMax(volume,minVolume);
-   volume=MathMin(volume,maxVolume);
+   volume=MathMin(volume,allowedMaximum);
    volume=MathFloor(volume/step+1e-8)*step;
+   if(volume+1e-8<minVolume || volume>allowedMaximum+1e-8)
+      return 0;
    int digits=0;
    double scaledStep=step;
    while(digits<8 && MathAbs(scaledStep-MathRound(scaledStep))>1e-8)
@@ -1349,7 +1353,7 @@ int OnInit()
    if(ChannelMagicNumber==MagicNumber ||
       ChannelSarStep<=0 || ChannelSarMaximum<=ChannelSarStep ||
       ChannelEntryDistancePoints<0 || ChannelStopLossPoints<0 ||
-      ChannelTakeProfitPoints<0 || ChannelFixedLot<=0 ||
+      ChannelTakeProfitPoints<0 || ChannelFixedLot<=0 || ChannelMaxLot<=0 ||
       ChannelOptimizedLotPercent<=0 || ChannelMaxBuyPositions<0 ||
       ChannelMaxSellPositions<0 || ChannelMaxSpreadPoints<0 ||
       ChannelSlippagePoints<0 || ChannelTrailActivationPoints<0 ||
